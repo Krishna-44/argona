@@ -149,13 +149,29 @@ def _outcome_table(high: np.ndarray, low: np.ndarray, close: np.ndarray,
 def event_study(df, strategy: str, horizon: int = 12,
                 tp_pct: float = 0.010, sl_pct: float = 0.006,
                 n_random: int = 1000, seed: int = 7,
-                invert: bool = False) -> EventStats:
+                invert: bool = False,
+                signals: tuple[np.ndarray, np.ndarray] | None = None,
+                slip_bps: float | None = None) -> EventStats:
     """Measure one strategy's per-signal edge against a random-entry baseline.
 
     `invert` swaps long/short. A signal that is reliably WORSE than random is
     information too — but only if the inverse survives the same test, because
     TP/SL geometry is asymmetric and flipping the side does not simply flip the
     sign of the return.
+
+    `signals` injects a (long, short) boolean pair instead of looking `strategy`
+    up in the catalog. That exists so the harness can be pointed at CONTROLS
+    whose answer is known in advance — a coin flip, which must fail, and a
+    peek at the next bar, which must pass. A validator nobody has tested on a
+    known-fake and a known-real signal is not evidence of anything; see
+    tests/test_gauntlet_controls.py.
+
+    `slip_bps` overrides the per-side slippage for this call. It is an explicit
+    argument rather than a module global because `_outcome_table` binds
+    SLIP_BPS as a DEFAULT ARGUMENT at import time: reassigning the global has
+    no effect on it, so the gauntlet's cost-stress gate was silently inert and
+    reported the unstressed number. The control tests caught it by printing the
+    same figure for 1x and 2x cost.
     """
     from . import backtest
 
@@ -164,11 +180,20 @@ def event_study(df, strategy: str, horizon: int = 12,
     low = df["Low"].to_numpy(dtype=float)
     n = len(close)
 
-    long_sig, short_sig = backtest.catalog_signals(df, strategy)
+    if signals is None:
+        long_sig, short_sig = backtest.catalog_signals(df, strategy)
+    else:
+        long_sig, short_sig = signals
+        if len(long_sig) != n or len(short_sig) != n:
+            raise ValueError(
+                f"injected signals must be {n} bars long, got "
+                f"{len(long_sig)}/{len(short_sig)}")
     if invert:
         long_sig, short_sig = short_sig, long_sig
         strategy = f"{strategy}_INV"
-    net_l, net_s, reason, held = _outcome_table(high, low, close, horizon, tp_pct, sl_pct)
+    net_l, net_s, reason, held = _outcome_table(
+        high, low, close, horizon, tp_pct, sl_pct,
+        slip_bps=SLIP_BPS if slip_bps is None else slip_bps)
 
     valid = np.isfinite(net_l) & np.isfinite(net_s)
     li = np.flatnonzero(np.asarray(long_sig, dtype=bool) & valid)
