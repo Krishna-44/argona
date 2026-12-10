@@ -19,3 +19,6 @@ websocket-client
 
 # MCP server
 mcp==2.3.0
+
+# Dev / test
+pytest>=9.0
