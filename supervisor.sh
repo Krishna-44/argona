@@ -63,6 +63,22 @@ rotate() {  # keep the logs from eating the disk over a long run
 api_up()  { curl -fsS --max-time 6 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; }
 web_up()  { curl -fsS --max-time 8 -o /dev/null "http://127.0.0.1:$WEB_PORT/" 2>/dev/null; }
 
+# Is the pid in the lock still OUR supervisor?
+#
+# `kill -0 $pid` alone is not enough, and this cost the desk a full day. The
+# lock held pid 768 from a previous boot. The Mac rebooted at 11:44:33 on
+# 2026-12-10 and the kernel handed 768 to Calendar's widget extension 54
+# seconds later, so `kill -0 768` succeeded, every launch logged "another
+# supervisor holds the lock (pid 768) -- exiting", and nothing ever started.
+# A bare pid is not an identity across reboots: pids are recycled. Check that
+# the process is actually running this script before believing it.
+holder_alive() {
+  local pid="${1:-}"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  ps -p "$pid" -o command= 2>/dev/null | grep -q "supervisor\.sh"
+}
+
 start_api() {
   log "starting API on $API_PORT"
   ( cd "$ROOT/backend" && nohup ./.venv/bin/python -m uvicorn app.main:app \
@@ -84,7 +100,7 @@ status() {
   # and sent me chasing a bug that did not exist.
   local holder
   holder=$(cat "$LOG_DIR/supervisor.lock/pid" 2>/dev/null)
-  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+  if holder_alive "$holder"; then
     echo "SUPERVISOR  running (pid $holder)"
   else
     echo "SUPERVISOR  not running"
@@ -97,14 +113,14 @@ status() {
 case "${1:-}" in
   --status) status; exit 0 ;;
   --stop)
-    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    if holder_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
       kill "$(cat "$PIDFILE")" && rm -f "$PIDFILE" && echo "supervisor stopped"
     else
       echo "supervisor not running"
     fi
     exit 0 ;;
   --daemon)
-    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    if holder_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
       echo "supervisor already running (pid $(cat "$PIDFILE"))"; exit 0
     fi
     # Detach into its OWN session, not just the background. `nohup &` plus
@@ -126,7 +142,7 @@ os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 os.execv("/bin/bash", ["bash", script, "--run"])
 PYDETACH
     sleep 2
-    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    if holder_alive "$(cat "$PIDFILE" 2>/dev/null)"; then
       echo "supervisor started (pid $(cat "$PIDFILE"))"
     else
       echo "supervisor failed to start — see $SUP_LOG"; exit 1
@@ -142,11 +158,12 @@ esac
 LOCKDIR="$LOG_DIR/supervisor.lock"
 if ! mkdir "$LOCKDIR" 2>/dev/null; then
   holder=$(cat "$LOCKDIR/pid" 2>/dev/null)
-  if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+  if holder_alive "$holder"; then
     log "another supervisor holds the lock (pid $holder) — exiting"
     exit 0
   fi
-  # Stale lock from a kill -9: the trap never ran. Take it over.
+  # Stale lock: a kill -9 whose trap never ran, or a pid recycled across a
+  # reboot and now owned by an unrelated process. Either way, take it over.
   log "clearing stale lock from pid ${holder:-unknown}"
   rm -rf "$LOCKDIR"; mkdir "$LOCKDIR" 2>/dev/null || exit 0
 fi
