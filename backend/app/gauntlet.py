@@ -269,6 +269,27 @@ def run(df, strategy: str, symbol: str = "?",
         passed=halves_ok,
         detail="splits the SUPPLIED window; cannot detect a lucky regime"))
 
+    # ---- Gate 6b: the RECENT half must stand on its own ----------------
+    # split_half above tests the SIGN in each half, and a decaying effect
+    # passes it comfortably. On 2026-12-10 that is exactly how MIDCPNIFTY
+    # momentum and donchian cleared a 200-cell Bonferroni: both were carried
+    # by the first 12 months (p = 0.0001 and 0.0000) and neither was
+    # significant in the second (p = 0.093 and 0.267), yet both halves were
+    # positive so the gate passed.
+    #
+    # An effect that has decayed to noise in the most recent year is not
+    # deployable whatever it did earlier, because the next bar is adjacent to
+    # the RECENT half, not the old one. Halving the sample costs power, so
+    # this bar is genuinely harder than the full-sample one -- that is the
+    # intended trade: a real, persistent edge with a usable sample clears it,
+    # and a decaying one does not.
+    v.gates.append(Gate(
+        name="recent_half",
+        rule=f"most recent half beats random on its own, p <= {ALPHA}",
+        observed=f"p = {b.p_value:.4f}, {b.mean_net_pct:+.4f}%",
+        passed=b.p_value <= ALPHA and b.mean_net_pct > 0,
+        detail="halved sample, so halved power -- deliberately strict"))
+
     # ---- Gate 7: survives doubled costs --------------------------------
     stressed = study(df, slip=signal_eval.SLIP_BPS * COST_STRESS)
     v.gates.append(Gate(
@@ -307,8 +328,13 @@ def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="python -m app.gauntlet",
         description="Run one strategy through every falsification gate.")
-    ap.add_argument("symbol")
-    ap.add_argument("strategy")
+    ap.add_argument("symbol", nargs="?")
+    ap.add_argument("strategy", nargs="?")
+    ap.add_argument("--sweep", action="store_true",
+                    help="run the whole catalog across every venue and write RESULTS.md")
+    ap.add_argument("--out", default="../RESULTS.md")
+    ap.add_argument("--render", action="store_true",
+                    help="rebuild the markdown from the saved RESULTS.json, no fetching")
     ap.add_argument("--period", default="2y")
     ap.add_argument("--interval", default="1h")
     ap.add_argument("--horizon", type=int, default=12)
@@ -317,12 +343,245 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
+    if a.render:
+        with open(a.out.rsplit(".", 1)[0] + ".json", encoding="utf-8") as fh:
+            saved = json.load(fh)
+        md = results_markdown(saved["rows"], saved["period"], saved["interval"],
+                              saved["horizon"], saved["tp_pct"], saved["sl_pct"])
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(md)
+        print(f"re-rendered {a.out} from saved rows")
+        return 0
+
+    if a.sweep:
+        def tick(venue, sym, strat, outcome):
+            print(f"  {venue:<13} {sym:<11} {strat:<16} {outcome}", flush=True)
+        print(f"sweep: {len(CATALOG)} strategies x "
+              f"{sum(len(v) for v in VENUES.values())} symbols\n", flush=True)
+        rows = sweep(period=a.period, interval=a.interval, horizon=a.horizon,
+                     tp_pct=a.tp / 100.0, sl_pct=a.sl / 100.0, progress=tick)
+        md = results_markdown(rows, a.period, a.interval, a.horizon,
+                              a.tp / 100.0, a.sl / 100.0)
+        with open(a.out, "w", encoding="utf-8") as fh:
+            fh.write(md)
+        # Sidecar, so the markdown can be regenerated without hitting the data
+        # source again -- re-fetching 25 symbols to reword a caveat is how you
+        # get rate-limited into a half-empty table.
+        with open(a.out.rsplit(".", 1)[0] + ".json", "w", encoding="utf-8") as fh:
+            json.dump({"period": a.period, "interval": a.interval,
+                       "horizon": a.horizon, "tp_pct": a.tp / 100.0,
+                       "sl_pct": a.sl / 100.0, "rows": rows}, fh, indent=1)
+        ok = [r for r in rows if not r.get("error")]
+        print(f"\nwrote {a.out}: {sum(1 for r in ok if r['passed'])} of "
+              f"{len(ok)} pairs survived")
+        return 0
+
+    if not a.symbol or not a.strategy:
+        ap.error("give SYMBOL and STRATEGY, or use --sweep")
+
     v = run_symbol(a.symbol, a.strategy, period=a.period, interval=a.interval,
                    horizon=a.horizon, tp_pct=a.tp / 100.0, sl_pct=a.sl / 100.0)
     print(json.dumps(v.as_dict(), indent=2) if a.json else v.report())
     # Exit 1 when the candidate is dead, so CI can gate on it.
     return 0 if v.passed else 1
 
+
+
+# ---------------------------------------------------------------------------
+# Sweep: the whole catalog across every venue, in one reproducible table.
+# ---------------------------------------------------------------------------
+
+CATALOG = ["momentum", "scalp_momentum", "ema_crossover", "donchian",
+           "supertrend", "rsi", "candlestick", "ut_score"]
+
+VENUES: dict[str, list[str]] = {
+    "India (NSE)":  ["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"],
+    "US":           ["SPY", "QQQ", "AAPL", "NVDA", "TSLA"],
+    "Europe":       ["DAX", "FTSE", "CAC"],
+    "Asia":         ["NIKKEI", "HSI", "KOSPI", "ASX", "STI"],
+    "Commodities":  ["GOLD", "CRUDE", "SILVER"],
+    "Crypto":       ["BTC", "ETH", "SOL", "XRP", "DOGE"],
+}
+
+
+def sweep(period: str = "2y", interval: str = "1h",
+          venues: dict[str, list[str]] | None = None,
+          strategies: list[str] | None = None,
+          horizon: int = 12, tp_pct: float = 0.010, sl_pct: float = 0.006,
+          progress=None) -> list[dict]:
+    """Run every (symbol, strategy) pair and return one row each.
+
+    History is fetched once per symbol, because the fetch is the expensive
+    part -- the gauntlet itself is about a second. Symbols whose history
+    cannot be fetched are returned as rows with an `error`, never dropped:
+    a sweep that silently skips what it could not load reports a cleaner
+    result than it earned.
+    """
+    from . import backtest
+    venues = venues or VENUES
+    strategies = strategies or CATALOG
+    rows: list[dict] = []
+
+    for venue, symbols in venues.items():
+        for sym in symbols:
+            try:
+                df = backtest.fetch_history(sym, period, interval, min_bars=200)
+            except Exception as e:                       # noqa: BLE001
+                df, err = None, f"{type(e).__name__}: {e}"
+            else:
+                err = None if (df is not None and len(df) >= 200) else "insufficient history"
+            if err:
+                rows.append({"venue": venue, "symbol": sym, "strategy": "-",
+                             "error": err})
+                if progress:
+                    progress(venue, sym, "-", err)
+                continue
+
+            for strat in strategies:
+                try:
+                    v = run(df, strat, symbol=sym, horizon=horizon,
+                            tp_pct=tp_pct, sl_pct=sl_pct)
+                    rows.append({
+                        "venue": venue, "symbol": sym, "strategy": strat,
+                        "bars": v.bars,
+                        "signals": v.stats.get("n_signals", 0),
+                        "net_pct": v.stats.get("mean_net_pct", 0.0),
+                        "p_value": v.stats.get("p_value", 1.0),
+                        "tp_rate": v.stats.get("tp_rate", 0.0),
+                        "passed": v.passed,
+                        "killed_by": v.killed_by,
+                        "error": None})
+                except Exception as e:                   # noqa: BLE001
+                    rows.append({"venue": venue, "symbol": sym,
+                                 "strategy": strat,
+                                 "error": f"{type(e).__name__}: {e}"})
+                if progress:
+                    r = rows[-1]
+                    progress(venue, sym, strat,
+                             r.get("error") or
+                             ("SURVIVED" if r.get("passed") else f"dead: {r.get('killed_by')}"))
+    return rows
+
+
+def results_markdown(rows: list[dict], period: str, interval: str,
+                     horizon: int, tp_pct: float, sl_pct: float) -> str:
+    """Render a sweep as RESULTS.md, including what the sweep costs itself."""
+    import datetime as _dt
+    import subprocess
+
+    try:
+        sha = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True,
+                             timeout=10).stdout.strip() or "unknown"
+    except Exception:                                    # noqa: BLE001
+        sha = "unknown"
+
+    ok = [r for r in rows if not r.get("error")]
+    bad = [r for r in rows if r.get("error")]
+    survived = [r for r in ok if r["passed"]]
+    n = len(ok)
+    # A sweep of n independent tests at ALPHA is expected to throw up
+    # ALPHA * n apparent winners from noise alone. Stating that number next
+    # to the survivor count is the difference between a results table and a
+    # data-mining exercise presented as one.
+    expected_false = ALPHA * n
+    sweep_bonf = ALPHA / max(n, 1)
+
+    out = [
+        "# Results",
+        "",
+        "Generated by `python -m app.gauntlet --sweep`. Regenerate it rather",
+        "than editing it; every number below comes from that one command.",
+        "",
+        f"- commit `{sha}`",
+        f"- generated {_dt.datetime.now(_dt.timezone.utc):%Y-%m-%d %H:%M} UTC",
+        f"- {period} of {interval} bars, hold {horizon} bars, "
+        f"TP {tp_pct * 100:.2f}% / SL {sl_pct * 100:.2f}%",
+        f"- round-trip cost {round_trip_cost_pct():.3f}% of notional "
+        "(India F&O rate card + 1bp/side slippage)",
+        "- data: yfinance, delayed; **paper only, no order was ever placed**",
+        "",
+        "## Summary",
+        "",
+        f"**{len(survived)} of {n} (symbol, strategy) pairs survived the gauntlet.**",
+        "",
+    ]
+
+    if n:
+        out += [
+            "The honest reading of that number has to account for the sweep",
+            "itself. Running {n} tests at alpha = {a} is expected to produce".format(n=n, a=ALPHA),
+            f"**~{expected_false:.1f} apparent winners from noise alone**, so a",
+            "survivor count at or below that is not evidence of anything. A",
+            f"result that is meant to survive this sweep needs p <= {sweep_bonf:.5f}",
+            f"({ALPHA}/{n}), not the per-family {ALPHA}/{N_CONFIGS_TESTED} = "
+            f"{ALPHA / N_CONFIGS_TESTED:.4f} used inside a single run.",
+            "",
+        ]
+        best = sorted(ok, key=lambda r: r["p_value"])[:5]
+        out += ["Lowest p-values in the sweep, for reference:", "",
+                "| Symbol | Strategy | Net/signal | p | Clears sweep-wide bar? |",
+                "|---|---|---:|---:|---|"]
+        for r in best:
+            out.append(f"| {r['symbol']} | `{r['strategy']}` | {r['net_pct']:+.4f}% "
+                       f"| {r['p_value']:.4f} | "
+                       f"{'yes' if r['p_value'] <= sweep_bonf else 'no'} |")
+        out.append("")
+
+    for venue in {r["venue"] for r in rows}:
+        vr = [r for r in rows if r["venue"] == venue]
+        out += [f"## {venue}", "",
+                "| Symbol | Strategy | Signals | Net/signal | p | TP rate | Verdict |",
+                "|---|---|---:|---:|---:|---:|---|"]
+        for r in vr:
+            if r.get("error"):
+                out.append(f"| {r['symbol']} | {r['strategy']} | — | — | — | — | "
+                           f"not run — {r['error']} |")
+                continue
+            verdict = "**SURVIVED**" if r["passed"] else f"dead — `{r['killed_by']}`"
+            out.append(
+                f"| {r['symbol']} | `{r['strategy']}` | {r['signals']} | "
+                f"{r['net_pct']:+.4f}% | {r['p_value']:.4f} | {r['tp_rate']:.2f}% | "
+                f"{verdict} |")
+        out.append("")
+
+    if bad:
+        out += [f"{len(bad)} cell(s) could not be run and are listed above as "
+                "`not run`. They are kept in the table so the denominator "
+                "stays honest.", ""]
+
+    out += [
+        "## What this sweep cannot tell you",
+        "",
+        "Stated here because each of these would otherwise let a reader take",
+        "the table for more than it is.",
+        "",
+        f"1. **The p-value cannot resolve below {1 / (RANDOM_DRAWS + 1):.5f}** "
+        f"({RANDOM_DRAWS} randomization draws), which is *above* the sweep-wide",
+        f"   bar of {sweep_bonf:.5f}. No cell in this table can clear that bar even in",
+        "   principle. Candidates have to be re-run with far more draws before",
+        "   their p-value means anything at this scale.",
+        "",
+        "2. **The cost model is the India F&O rate card, applied to every venue.**",
+        "   It is correct for NSE instruments and wrong everywhere else. A KOSPI",
+        "   or ASX cell is measured against a toll it would never actually pay,",
+        "   so survivors outside India are not comparable to survivors inside it.",
+        "",
+        "3. **The Bonferroni correction assumes 200 independent tests.** Eight",
+        "   strategies on one symbol share the same bars and are strongly",
+        f"   correlated, so the true bar sits somewhere between {ALPHA}/8 and",
+        f"   {ALPHA}/200. The honest reading is that it is not known precisely.",
+        "",
+        "4. **This window is the entire sample.** The data source caps hourly",
+        "   history at 730 days, so there is no earlier hourly data to hold out.",
+        "   Every gate here is in-sample; none of them is a forward test.",
+        "",
+        "5. **Several symbols are indices, not directly tradeable instruments.**",
+        "   Where no liquid future exists at this granularity, a result is not",
+        "   reachable even if it were real.",
+        "",
+    ]
+    return "\n".join(out)
 
 if __name__ == "__main__":
     raise SystemExit(_main())

@@ -1507,3 +1507,75 @@ master carries only today's. That data is commercial.
 Six signal families, six dead. This one got furthest: it passed shuffled-rank
 baselines, passed split-half across different regimes, and matched published
 literature.
+
+---
+
+## 2026-12-10 — The sweep, and the gate the sweep forced me to add
+
+Ran the whole catalog across every venue in one command
+(`python -m app.gauntlet --sweep`, 8 strategies x 25 symbols = 200 cells).
+First run: **6 of 200 survived**. Expected from noise at alpha=0.05 on 200
+tests: ~10. So the survivor count was already *below* chance.
+
+Six survivors clustered on three symbols — KOSPI (3), MIDCPNIFTY (2), ASX (1).
+Clustering by symbol rather than by strategy is a hint that something
+symbol-specific is doing the work, not a strategy.
+
+**The p-value floor.** All the leaders reported p = 0.0010, which is exactly
+1/(1000+1) — the resolution limit of a 1000-draw randomization test. The
+sweep-wide Bonferroni bar is 0.05/200 = 0.00025. So with 1000 draws *no cell
+can clear the bar even in principle*. Re-ran the six at 100,000 draws:
+
+    KOSPI      scalp_momentum  +0.0903%  p 0.00010   clears
+    KOSPI      donchian        +0.1347%  p 0.00290   no
+    KOSPI      ut_score        +0.0667%  p 0.00380   no
+    ASX        rsi             +0.0245%  p 0.00120   no
+    MIDCPNIFTY momentum        +0.0517%  p 0.00000   clears
+    MIDCPNIFTY donchian        +0.1065%  p 0.00010   clears
+
+Three cleared a 200-cell correction. First time anything has. Checks run
+before believing it:
+
+* **Stale prints** — ruled out. Repeat closes 0.00%/0.03%/0.25% for
+  KOSPI/MIDCPNIFTY/ASX; no zero-range bars to speak of.
+* **Entry delay** — all three decayed *gracefully* over +1/+2/+3 bars rather
+  than collapsing, which looks like a real short-lived effect. But this is
+  weaker evidence than it appears: a signal at bar i and at i+1 share 11 of
+  their 12 outcome bars, so the delayed columns are not independent
+  measurements. Noted, not counted.
+* **Independent probe** — KOSPI scalp_momentum on 10y of DAILY bars, geometry
+  scaled so TP sits at the same multiple of a typical bar move: **p = 0.3378.
+  Does not replicate.** MIDCPNIFTY could not be checked: yfinance serves 3447
+  hourly bars for `NIFTY_MIDCAP_100.NS` and *zero* daily bars. Inspected the
+  hourly series directly — 495 sessions, 7 bars/day, NSE hours, 47k-64k range
+  — it is a real series; the daily gap is a source quirk, not a fake.
+* **Year by year** — this is what killed them:
+
+        momentum   first 12 months  +0.0777%  p 0.0001
+        momentum   second 12 months +0.0222%  p 0.0930
+        donchian   first 12 months  +0.1829%  p 0.0000
+        donchian   second 12 months +0.0183%  p 0.2669
+
+**My own gate was too weak, and this result is what exposed it.** `split_half`
+required both halves to be POSITIVE. A decaying effect passes that easily:
+both halves were positive, so a strategy whose edge had evaporated in the most
+recent year cleared a 200-cell Bonferroni. Added `recent_half`: the more
+recent half must beat the random baseline *on its own* at alpha. The reasoning
+is that the next bar is adjacent to the recent half, not the old one, so an
+effect that has decayed to noise there is not deployable whatever it did
+earlier. It costs power — half the sample — and that is the intended trade.
+
+Re-ran the sweep with the gate: **4 of 200**, both MIDCPNIFTY cells now dead on
+`recent_half` exactly as the year-split predicted. The positive control
+(look-ahead) still clears the stricter gate, so it is not simply killing
+everything.
+
+The 4 remaining are all Asia, and all are measured against the **India F&O
+cost card**, which is the wrong rate card for KOSPI and ASX. They are not
+comparable to the NSE cells and are not claims.
+
+Net: still nothing defensible. Added to the generated report a "What this
+sweep cannot tell you" section covering the p-value floor, the wrong cost card
+off-NSE, the independence assumption in the 200-cell correction, and the fact
+that the data source caps hourly history at 730 days — so this window IS the
+whole sample and no forward test is possible from it.
